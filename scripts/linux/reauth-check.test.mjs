@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CODE_BOX, ENGINE_ANSWER, KEYRING_SESSION, LOGIN_PASSWORD_ENV, OWNER_CHECK, askedAgain, codeDrawn, fieldChanges, launchPlan, noWindow, parseArgs, runCheck, settingsOrigin, viewableWindow } from "./reauth-check.mjs";
+import { CODE_BOX, ENGINE_ANSWER, KEYRING_SESSION, LOGIN_PASSWORD_ENV, LOST_ANSWER, OWNER_CHECK, askedAgain, codeDrawn, fieldChanges, failWhenLost, launchPlan, lostAnswerLine, noWindow, openPages, parseArgs, runCheck, settingsOrigin, viewableWindow } from "./reauth-check.mjs";
 import { RUN_MARKER, XVFB_ARGS } from "./smoke-gpui.mjs";
 
 test("parseArgs takes one of --app and --package and an --out", () => {
@@ -102,6 +102,36 @@ test("the owner check lines the check reads are the ones linux_reauth.rs writes"
   const lines = log.match(OWNER_CHECK);
   assert.equal(lines.length, 2);
   assert.deepEqual(lines.map((line) => ENGINE_ANSWER.exec(line)?.[1]), [undefined, "Denied"]);
+});
+
+test("a question the engine drops is a failure, and a known gap only for an engine that predates the fix (#13236)", () => {
+  const reauth = readFileSync(new URL("../../crates/ardia-app/src/sync_engine/actions/platform/linux_reauth.rs", import.meta.url), "utf8");
+  assert.ok(reauth.includes('"[sync] device owner check refused by the engine on Linux: {problem}"'));
+  const dropped = "x [sync] device owner check refused by the engine on Linux: ac_sync_owner_confirm: no reply\n";
+  const denied = "x [sync] device owner check on Linux: the engine answered Denied\n";
+  assert.match(dropped, LOST_ANSWER);
+  assert.doesNotMatch(denied, LOST_ANSWER);
+  assert.doesNotThrow(() => failWhenLost("cancel", denied));
+  let lost;
+  assert.throws(() => failWhenLost("wrong-password", dropped), (error) => (lost = error, true));
+  assert.match(lostAnswerLine(lost, true), /^GAP {3}wrong-password: the engine dropped the question.*#13236/);
+  assert.equal(lostAnswerLine(lost, false), null);
+  assert.equal(lostAnswerLine(new Error("Ardia exited (code=139, signal=null)"), true), null);
+  assert.deepEqual([parseArgs(["--app", "d", "--out", "o"]).allowLostAnswer, parseArgs(["--app", "d", "--out", "o", "--record"]).record], [false, true]);
+  assert.equal(parseArgs(["--app", "d", "--out", "o", "--allow-lost-answer"]).allowLostAnswer, true);
+  const workflow = readFileSync(new URL("../../.github/workflows/linux.yml", import.meta.url), "utf8");
+  assert.match(workflow, /if \[ "\$ENGINE_EXACT" != true \]; then\n\s+reauth_args\+=\(--allow-lost-answer\)\n\s+fi/);
+});
+
+test("openPages counts the engine's pages, and says nothing when DevTools can't tell", async () => {
+  const log = "DevTools listening on ws://127.0.0.1:43979/devtools/browser/9ef0\n";
+  const urls = [];
+  const targets = [{ type: "page" }, { type: "service_worker" }, { type: "page" }];
+  assert.equal(await openPages(log, async (url) => (urls.push(url), targets)), 2);
+  assert.deepEqual(urls, ["http://127.0.0.1:43979/json/list"]);
+  assert.equal(await openPages(log, async () => [{ type: "service_worker" }]), 0);
+  assert.equal(await openPages(log, async () => Promise.reject(new Error("refused"))), null);
+  assert.equal(await openPages("no port yet", async () => []), null);
 });
 
 test("askedAgain reads the dialog once per probe, so a window that unmaps between reads is a miss, not a crash (#12876)", () => {
