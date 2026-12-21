@@ -1,0 +1,191 @@
+diff --git a/apps/android/app/src/main/kotlin/com/ardia/android/media/NowPlaying.kt b/apps/android/app/src/main/kotlin/com/ardia/android/media/NowPlaying.kt
+index 29d30ee4d7..5f5a5e74df 100644
+--- a/apps/android/app/src/main/kotlin/com/ardia/android/media/NowPlaying.kt
++++ b/apps/android/app/src/main/kotlin/com/ardia/android/media/NowPlaying.kt
+@@ -5,7 +5,10 @@ import com.ardia.android.telemetry.NativeTelemetry
+ import com.ardia.browser.DevelopmentWebViewEngine
+ import com.ardia.browser.PageMediaNowPlaying
+ import com.ardia.browser.PageMediaPublisher
++import com.ardia.browser.PageMediaSessionHub
+ import com.ardia.browser.PageMediaSessionItem
++import com.ardia.design.FaviconPixels
++import com.ardia.design.HttpFaviconFetcher
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.MutableStateFlow
+@@ -27,6 +30,11 @@ class NowPlaying(
+     private val dismissedState = MutableStateFlow<Map<String, Double>>(emptyMap())
+     private val countedState = MutableStateFlow<Map<String, Double>>(emptyMap())
+     private var serial = 0L
++    private val artwork = HttpFaviconFetcher()
++
++    init {
++        PageMediaSessionHub.artwork = { url -> artwork.fetch(url)?.let { FaviconPixels.decode(it, CARD_ARTWORK_SIDE) } }
++    }
+ 
+     val dismissed: StateFlow<Map<String, Double>> = dismissedState.asStateFlow()
+     val shelf: StateFlow<Map<String, PageMediaSessionItem>> = shelfState.asStateFlow()
+@@ -98,6 +106,7 @@ class NowPlaying(
+ 
+     companion object {
+         const val PENDING_CONFIRM_MS = 2_000L
++        private const val CARD_ARTWORK_SIDE = 512
+ 
+         fun withPending(shelf: Map<String, PageMediaSessionItem>, pending: Map<String, PendingPlayback>): Map<String, PageMediaSessionItem> {
+             if (pending.isEmpty()) return shelf
+diff --git a/apps/android/app/src/test/kotlin/com/ardia/android/media/MediaCardArtworkTest.kt b/apps/android/app/src/test/kotlin/com/ardia/android/media/MediaCardArtworkTest.kt
+new file mode 100644
+index 0000000000..5f8cc9b87b
+--- /dev/null
++++ b/apps/android/app/src/test/kotlin/com/ardia/android/media/MediaCardArtworkTest.kt
+@@ -0,0 +1,28 @@
++package com.ardia.android.media
++
++import java.io.File
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class MediaCardArtworkTest {
++    private val sources = listOf(File("src/main/kotlin"), File("../../../packages/phone/android/src/main/java"))
++        .flatMap { root -> root.walkTopDown().filter { it.extension == "kt" } }
++        .associate { it.name to it.readText() }
++
++    @Test
++    fun everyMediaSessionLoadsArtworkThroughArdia() {
++        val sessions = sources.values.flatMap { text -> text.lines().filter { "MediaSession.Builder(" in it } }
++        assertTrue(sessions.isNotEmpty())
++        for (line in sessions) assertTrue(line, ".setBitmapLoader(CacheBitmapLoader(artwork))" in line)
++        assertEquals(emptyList<String>(), sources.filterValues { "DataSourceBitmapLoader" in it || "SimpleBitmapLoader" in it }.keys.toList())
++    }
++
++    @Test
++    fun theCardUsesTheCheckedFetcher() {
++        assertTrue("PageMediaArtwork { url -> PageMediaSessionHub.artwork(url) }" in sources.getValue("PageMediaSessionService.kt"))
++        val playing = sources.getValue("NowPlaying.kt")
++        assertTrue("private val artwork = HttpFaviconFetcher()" in playing)
++        assertTrue("PageMediaSessionHub.artwork = { url -> artwork.fetch(url)" in playing)
++    }
++}
+diff --git a/apps/browser/src/boundaries.json b/apps/browser/src/boundaries.json
+index 940acd195b..8cfe623ffd 100644
+--- a/apps/browser/src/boundaries.json
++++ b/apps/browser/src/boundaries.json
+@@ -1581,6 +1581,18 @@
+       ],
+       "detected": false
+     },
++    {
++      "id": "android-media-card:artwork",
++      "source": "page",
++      "guard": "Android's system media card shows artwork whose address a page sets. PageMediaMessage.artwork keeps only plain https addresses, and the card carries none for an Incognito tab. PageMediaSessionService gives media3 its own BitmapLoader (PageMediaArtwork), so media3 never opens a connection: the bytes come from HttpFaviconFetcher, which checks every redirect hop and DNS answer against ResearchAddressPolicy and stops at 1 MiB, and FaviconPixels.decode scales them to 512 px",
++      "checks": [
++        "packages/phone/android/src/main/java/com/ardia/browser/PageMediaSessionService.kt#setBitmapLoader(CacheBitmapLoader(artwork))",
++        "packages/phone/android/src/main/java/com/ardia/browser/PageMediaMessage.kt#fun artwork",
++        "apps/android/app/src/main/kotlin/com/ardia/android/media/NowPlaying.kt#PageMediaSessionHub.artwork = ",
++        "apps/android/app/src/test/kotlin/com/ardia/android/media/MediaCardArtworkTest.kt#fun everyMediaSessionLoadsArtworkThroughArdia"
++      ],
++      "detected": false
++    },
+     {
+       "id": "phone-favicons:iconAddresses",
+       "source": "page",
+diff --git a/packages/phone/android/src/main/java/com/ardia/browser/PageMediaArtwork.kt b/packages/phone/android/src/main/java/com/ardia/browser/PageMediaArtwork.kt
+new file mode 100644
+index 0000000000..43408d80c5
+--- /dev/null
++++ b/packages/phone/android/src/main/java/com/ardia/browser/PageMediaArtwork.kt
+@@ -0,0 +1,38 @@
++package com.ardia.browser
++
++import android.graphics.Bitmap
++import android.net.Uri
++import androidx.media3.common.util.BitmapLoader
++import androidx.media3.common.util.UnstableApi
++import com.google.common.util.concurrent.ListenableFuture
++import com.google.common.util.concurrent.SettableFuture
++import java.io.IOException
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.cancel
++import kotlinx.coroutines.launch
++
++@UnstableApi
++internal class PageMediaArtwork(private val load: suspend (String) -> Bitmap?) : BitmapLoader {
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++
++    override fun supportsMimeType(mimeType: String): Boolean = false
++
++    override fun decodeBitmap(data: ByteArray): ListenableFuture<Bitmap> = refused()
++
++    override fun loadBitmap(uri: Uri): ListenableFuture<Bitmap> {
++        val loaded = SettableFuture.create<Bitmap>()
++        val job = scope.launch {
++            val bitmap = runCatching { load(uri.toString()) }.getOrNull()
++            if (bitmap != null) loaded.set(bitmap)
++        }
++        job.invokeOnCompletion { loaded.setException(IOException("no artwork")) }
++        loaded.addListener({ if (loaded.isCancelled) job.cancel() }, Runnable::run)
++        return loaded
++    }
++
++    fun close() = scope.cancel()
++
++    private fun refused(): ListenableFuture<Bitmap> = SettableFuture.create<Bitmap>().apply { setException(IOException("no artwork")) }
++}
+diff --git a/packages/phone/android/src/main/java/com/ardia/browser/PageMediaSessionHub.kt b/packages/phone/android/src/main/java/com/ardia/browser/PageMediaSessionHub.kt
+index 737bca6339..7c43c1a525 100644
+--- a/packages/phone/android/src/main/java/com/ardia/browser/PageMediaSessionHub.kt
++++ b/packages/phone/android/src/main/java/com/ardia/browser/PageMediaSessionHub.kt
+@@ -1,5 +1,6 @@
+ package com.ardia.browser
+ 
++import android.graphics.Bitmap
+ import java.util.concurrent.CopyOnWriteArraySet
+ 
+ object PageMediaSessionHub {
+@@ -20,6 +21,9 @@ object PageMediaSessionHub {
+     @Volatile
+     var pageTitle: (String) -> String = { "" }
+ 
++    @Volatile
++    var artwork: suspend (String) -> Bitmap? = { null }
++
+     @Volatile
+     var command: (shown: PageMediaShown, name: String, seconds: Double?) -> Boolean = { _, _, _ -> false }
+ 
+diff --git a/packages/phone/android/src/main/java/com/ardia/browser/PageMediaSessionService.kt b/packages/phone/android/src/main/java/com/ardia/browser/PageMediaSessionService.kt
+index 5950139f27..447793ed42 100644
+--- a/packages/phone/android/src/main/java/com/ardia/browser/PageMediaSessionService.kt
++++ b/packages/phone/android/src/main/java/com/ardia/browser/PageMediaSessionService.kt
+@@ -6,18 +6,20 @@ import android.os.Handler
+ import android.os.Looper
+ import android.os.Process
+ import android.util.Log
++import androidx.media3.session.CacheBitmapLoader
+ import androidx.media3.session.MediaSession
+ import androidx.media3.session.MediaSessionService
+ 
+ class PageMediaSessionService : MediaSessionService() {
+     private var session: MediaSession? = null
++    private val artwork = PageMediaArtwork { url -> PageMediaSessionHub.artwork(url) }
+     private val main = Handler(Looper.getMainLooper())
+     private val tell = Runnable { PageMediaSessionHub.serviceChanged() }
+ 
+     override fun onCreate() {
+         super.onCreate()
+         setMediaNotificationProvider(PageMediaNotificationProvider(this, ::triggerNotificationUpdate))
+-        val builder = MediaSession.Builder(this, PageMediaPlayer(mainLooper)).setId(SESSION_ID).setCallback(ownAndTrustedOnly)
++        val builder = MediaSession.Builder(this, PageMediaPlayer(mainLooper)).setId(SESSION_ID).setCallback(ownAndTrustedOnly).setBitmapLoader(CacheBitmapLoader(artwork))
+         packageManager.getLaunchIntentForPackage(packageName)?.let { launch ->
+             builder.setSessionActivity(PendingIntent.getActivity(this, 0, launch, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+         }
+@@ -58,6 +60,7 @@ class PageMediaSessionService : MediaSessionService() {
+             held.release()
+         }
+         session = null
++        artwork.close()
+         super.onDestroy()
+     }
+ 
