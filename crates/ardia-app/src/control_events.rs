@@ -2104,6 +2104,41 @@ mod tests {
     }
 
     #[test]
+    fn stopping_a_first_load_reports_no_navigation() {
+        use ardia_engine::EngineEvent;
+        use ardia_ui::HostCommand;
+        use ardia_ui::host::UiHost;
+
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let (app, engine) = crate::coordinator::tests::plain_app();
+        let tab = app.active_tab().expect("active tab");
+        let page = app.engine_tab(&tab).expect("bound tab");
+        let site = "https://slow.example/inbox";
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer: Writer = Arc::new(Mutex::new(Box::new(Lines(buffer.clone()))));
+        let connection = 4_049_002;
+        connected(connection, writer);
+        app.control_subscribe(connection, &json!({ "events": ["tab.navigated"] }))
+            .expect("subscribed");
+        engine.set_pending_page(page, site, true).expect("pending");
+        engine.emit(EngineEvent::UrlChanged {
+            tab: page,
+            url: site.into(),
+        });
+        app.pump();
+        app.send(HostCommand::StopLoading(tab.clone()));
+        engine.set_awaiting_first_document(page, false);
+        engine.emit(EngineEvent::UrlChanged {
+            tab: page,
+            url: String::new(),
+        });
+        let lines = wait_for(&buffer, &app, |_| false);
+        assert!(named(&lines, "tab.navigated").is_empty(), "{lines:?}");
+        assert_eq!(app.store().snapshot().tabs[&tab].url, site);
+        closed(connection);
+    }
+
+    #[test]
     fn a_rewritten_link_never_reports_the_address_it_was_sent_from() {
         let mut book = Book::default();
         let tab = TabId::new("tab-link");

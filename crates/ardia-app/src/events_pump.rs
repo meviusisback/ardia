@@ -515,7 +515,6 @@ impl AppCoordinator {
                     ahead.pop_front();
                 }
             }
-            let event = self.keep_stopped_address(event);
             self.note_reader_event(&event);
             self.note_page_overlay(&event);
             self.note_media_event(&event);
@@ -538,6 +537,7 @@ impl AppCoordinator {
             if self.settled_on_engine_new_tab(&event, &mut batch) {
                 continue;
             }
+            let event = self.keep_stopped_address(event);
             if let Some((tab, update)) = self.page_update_for(&event, &batch) {
                 let home_history = (update.can_go_back.is_some()
                     || update.can_go_forward.is_some())
@@ -3417,8 +3417,9 @@ impl AppCoordinator {
                 if engine_tints {
                     self.bridge.lock().take_theme_stale(&tab);
                 }
+                let held_stop = self.holds_stopped_address(&tab, engine_tab, url);
                 let mut update = PageUpdate {
-                    url: (!*discarded && !url.is_empty()).then(|| url.clone()),
+                    url: (!*discarded && !held_stop && !url.is_empty()).then(|| url.clone()),
                     title: Some(title.clone()),
                     loading: Some(*loading),
                     progress: Some(*progress as f32),

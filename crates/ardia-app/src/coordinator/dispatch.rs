@@ -122,6 +122,7 @@ impl AppCoordinator {
             return Ok(Outcome::default());
         }
         if let Action::Navigate { tab, input } = &action {
+            self.forget_stopped_load(tab);
             self.note_leaving_new_tab(tab);
             if navigated_directly {
                 self.note_typed_new_tab_page(tab, input);

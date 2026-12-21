@@ -50,7 +50,7 @@ impl AppCoordinator {
         else {
             return event;
         };
-        if is_blank_address(url) && self.shows_only_its_first_blank(page) {
+        if self.holds_stopped_address(&tab, page, url) {
             return EngineEvent::UrlChanged {
                 tab: page,
                 url: address,
@@ -60,6 +60,18 @@ impl AppCoordinator {
             self.set_stopped_address(&tab, page, None);
         }
         event
+    }
+
+    pub(crate) fn holds_stopped_address(&self, tab: &TabId, page: EngineTabId, url: &str) -> bool {
+        is_blank_address(url)
+            && self.stopped_address(tab, page).is_some()
+            && self.shows_only_its_first_blank(page)
+    }
+
+    pub(crate) fn forget_stopped_load(&self, tab: &TabId) {
+        if let Some(opened) = &mut self.bridge.lock().runtime_mut(tab).engine.opened_here {
+            opened.stopped_at = None;
+        }
     }
 
     pub(crate) fn stopped_load_to_retry(&self, tab: &TabId, page: EngineTabId) -> Option<String> {
@@ -248,6 +260,41 @@ mod tests {
         newer.report("https://newer.example/");
         newer.report("");
         assert_eq!(newer.url(), "");
+    }
+
+    #[test]
+    fn going_to_a_blank_page_after_a_stop_forgets_the_stopped_address() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let loading = Loading::first_page("");
+        loading.stop();
+        loading
+            .app
+            .dispatch_action(Action::Navigate {
+                tab: loading.tab.clone(),
+                input: "about:blank".into(),
+            })
+            .unwrap();
+        loading.app.pump();
+        loading
+            .mock
+            .set_committed_page(loading.page, "about:blank")
+            .unwrap();
+        loading.report("about:blank");
+        assert_eq!(loading.url(), "about:blank");
+    }
+
+    #[test]
+    fn a_resync_keeps_the_address_of_a_stopped_first_load() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let loading = Loading::first_page("about:blank");
+        loading.stop();
+        loading
+            .mock
+            .set_pending_page(loading.page, "about:blank", false)
+            .unwrap();
+        loading.app.resync();
+        loading.app.pump();
+        assert_eq!(loading.url(), SITE);
     }
 
     #[test]
