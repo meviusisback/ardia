@@ -4367,6 +4367,38 @@ bool TakeAwayAlert(NSNumber *key) {
   return true;
 }
 
+NSMenuItem *CommandItem(NSMenu *menu, NSString *command) {
+  for (NSMenuItem *item in menu.itemArray) {
+    NSDictionary *bound = [item.representedObject isKindOfClass:NSDictionary.class] ? item.representedObject : nil;
+    if ([bound[@"command"] isEqual:command]) return item;
+    if (item.submenu)
+      if (NSMenuItem *found = CommandItem(item.submenu, command)) return found;
+  }
+  return nil;
+}
+
+bool PressesKeyEquivalent(NSEvent *event, NSMenuItem *item) {
+  const NSEventModifierFlags chords = NSEventModifierFlagCommand | NSEventModifierFlagShift |
+                                      NSEventModifierFlagOption | NSEventModifierFlagControl;
+  NSString *key = item.keyEquivalent;
+  if (!key.length || (event.modifierFlags & chords) != (item.keyEquivalentModifierMask & chords)) return false;
+  return [event.characters caseInsensitiveCompare:key] == NSOrderedSame ||
+         [event.charactersIgnoringModifiers caseInsensitiveCompare:key] == NSOrderedSame;
+}
+
+id ConfirmOnQuitShortcut(NSAlert *alert, void (^confirmed)(void)) {
+  return [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                               handler:^NSEvent *(NSEvent *event) {
+    NSMenuItem *quit = CommandItem(NSApp.mainMenu, @"quit");
+    if (NSApp.modalWindow != alert.window || !quit || !PressesKeyEquivalent(event, quit)) return event;
+    if (!event.isARepeat) {
+      confirmed();
+      [alert.buttons.firstObject performClick:nil];
+    }
+    return nil;
+  }];
+}
+
 NSWindow *SheetParent(void *window) {
   NSWindow *parent = (__bridge NSWindow *)window;
   return parent && parent.isVisible && !parent.isMiniaturized ? parent : nil;
@@ -4414,15 +4446,21 @@ extern "C" ArdiaBridgeStatus ardia_bridge_alert(const char *json, void *window, 
         [done finish:unshown];
         return;
       }
+      __block bool byShortcut = false;
+      id monitor = Flag(spec, @"confirmsOnQuitShortcut") ? ConfirmOnQuitShortcut(alert, ^{ byShortcut = true; }) : nil;
       @try {
         const NSModalResponse response = [alert runModal];
         const NSModalResponse answered = AlertStillShown(key, alert) ? response : NSModalResponseAbort;
         ForgetAlert(key, tag, alert);
-        [done finish:AlertAnswer(alert, answered, field)];
+        NSMutableDictionary *answer = [AlertAnswer(alert, answered, field) mutableCopy];
+        answer[@"byShortcut"] = @(byShortcut);
+        [done finish:answer];
       } @catch (NSException *exception) {
         ForgetAlert(key, tag, alert);
         NSLog(@"[ardia-engine] %@: %@", exception.name, exception.reason);
         [done fail:exception.reason ?: exception.name];
+      } @finally {
+        if (monitor) [NSEvent removeMonitor:monitor];
       }
     };
     if (tag) {

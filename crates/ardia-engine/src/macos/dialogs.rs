@@ -45,6 +45,7 @@ pub struct Alert {
     pub cancel: Option<usize>,
     pub suppression: Option<String>,
     pub field: Option<PromptField>,
+    pub confirms_on_quit_shortcut: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
 }
@@ -54,6 +55,7 @@ pub struct Alert {
 pub struct AlertResponse {
     pub button: Option<usize>,
     pub suppressed: bool,
+    pub by_shortcut: bool,
     pub text: Option<String>,
     pub shown: bool,
     pub dismissed: bool,
@@ -121,6 +123,11 @@ impl Alert {
 
     pub fn suppression(mut self, title: &str) -> Self {
         self.suppression = Some(title.to_owned());
+        self
+    }
+
+    pub fn confirm_on_quit_shortcut(mut self) -> Self {
+        self.confirms_on_quit_shortcut = true;
         self
     }
 
